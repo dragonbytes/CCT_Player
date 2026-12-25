@@ -13,27 +13,7 @@
 * when playback is done. If you don't do that, some songs end in a wonky way LOL.
 *********************************************************************************
 
-; Definitions/equates 
-mpi_reg           	EQU   $FF7F
-ymf_status        	EQU   ymf_rsel_0
-ymf_rsel_0        	EQU   $FF50
-ymf_data_0        	EQU   $FF51
-ymf_rsel_1        	EQU   $FF52
-ymf_data_1        	EQU   $FF53
-ymf_reset         	EQU   $FF54
-
-mmmpi_extended_reg	EQU 	$FF42
-
-; CoCoPSG Definitions and Equates
-psg_mem_bank_0 		EQU 	$FF5A 
-psg_mem_bank_1  		EQU 	$FF5B 
-psg_control_reg 		EQU 	$FF5D 
-psg_ym_reg_select 	EQU 	$FF5E
-psg_ym_data_port 		EQU 	$FF5F
-
-; Game Master Cartridge Definitions and Equates
-gmc_register 		EQU  	$FF41 
-
+      include cct.d
 cct_block_count   	EQU   vgmDataBuffer+30
 vgm_block_end     	EQU   $4000
 vgm_block_start   	EQU   $2000
