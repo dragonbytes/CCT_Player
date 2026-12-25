@@ -111,7 +111,79 @@ vgmLoopParam      RMB   1
 vgmLoopSamples    RMB   4
 vgmCurrentClock 	RMB 	4
 
+; uiMode describes the screen, independently of the sound state.
+; Zero selects the player so CLR and TST can switch back cheaply.
+; CCT_Refresh skips both modes at or above CCT_QuitView.
+CCT_BrowseView    equ 1
+CCT_QuitView      equ 2
+CCT_ClearView     equ 3        ; one final paint in CCT_PanelEnd
+
+; Direct-page switches. Keep the larger UI buffers after the playlist.
+uiDirEOF          rmb 1        ; forward scan reached the actual end
+uiActive          rmb 1
+uiQuiet           rmb 1
+uiChange          rmb 1
+uiFinish          rmb 1
+uiMode            rmb 1        ; player, Browse, quit question or erase
+uiDirty           rmb 1
+uiRows            rmb 1
+uiWidth           rmb 1
+uiHeight          rmb 1
+uiCols            rmb 1
+uiLine            rmb 1
+uiLeft            rmb 1
+uiSecond          rmb 2
+uiLastTick        rmb 2
+uiFraction        rmb 2
+uiTotal           rmb 2
+uiTitle           rmb 2
+uiArtist          rmb 2
+uiNext            rmb 2
+uiKey             rmb 1         ; next foreground command, zero if none
+uiDepth           rmb 1
+uiDir             rmb 1        ; open RBF path or $FF, independent of uiCount
+uiCount           rmb 1
+uiChoice          rmb 1
+uiScan            rmb 1
+uiProblem         rmb 1        ; 0 hints, 1 open failed, 2 M3U diagnostic
+uiFolderRoot      rmb 1         ; private folder root kind during CCT_Folder
+uiBar             rmb 1
+uiUsed            rmb 1
+uiCCT             rmb 1
+uiBarRest         rmb 2
+uiBack            rmb 1        ; live entries still needed before uiBase
+uiBottom          rmb 1        ; count the final screen backwards
+uiBase            rmb 4        ; RBF byte offset of the cache, high word first
+uiCheck           rmb 2        ; next input check, bytes from start of queue block
+uiTick            rmb 1         ; elapsed time changed without a layout change
+uiWorker          rmb 1         ; internal copy owns playback
+uiChild           rmb 1         ; launcher waits for its playing child
 loaderPID         rmb 1         ; valid only while opening /cctq
+uiReturn          rmb 1         ; view before Q
+uiTop             rmb 1         ; first visible directory index
+uiMove            rmb 1         ; previous selection plus one, zero if none
+uiIdle            rmb 1         ; no active song, still choosing music
+uiArrow           rmb 1         ; pending Left or Right in either view
+uiTarget          rmb 2         ; preview only, the clock still advances
+uiMark            rmb 1         ; NTSC down counter on first press or last step
+uiClock           rmb 1
+uiWrap            rmb 1         ; high byte of decoded tick count for CCT
+uiRepeat          rmb 1         ; arrow whose queued repeats we can discard
+uiPending         rmb 1         ; unread bytes at release, not later presses
+uiSeen            rmb 1         ; same arrow twice before observed release
+uiRebuild         rmb 1         ; service controls before the seek reaches Running
+seekBase          rmb 2         ; whole seconds skipped in this decode
+uiSeeking         rmb 1         ; preview active until key release
+seekLeft          rmb 2         ; whole seconds still to decode silently
+seekLoops         rmb 1         ; original repeat count
+seekLatch         rmb 1         ; last SN76489 latch index
+seekPID           rmb 1        ; saved for a temporary priority change
+seekPrior         rmb 1
+resumeFill        rmb 1        ; Space can start with a shorter lead
+uiEnd             equ .
+      ifgt uiEnd-256
+      error UI exceeds direct page
+      endc
 vgmBlockMap       RMB   256
 vgmDataBuffer     RMB   256
 vgmTotalSamples   RMB   4
@@ -145,6 +217,42 @@ playlistBuffer    RMB   1024
 playlist_buffer_sz EQU 	.-playlistBuffer
 
       rmb 1                    ; terminator for an exactly full M3U
+; I$ReadLn takes at most 255 bytes including CR. Use the same
+; limit for the song, the open folder and every name we join.
+CCT_PathMax       equ 254
+uiFolder          rmb CCT_PathMax+1
+uiLocation        rmb CCT_PathMax+1
+uiPlaying         rmb CCT_PathMax+1
+uiRemember        rmb 30
+uiEntry           rmb DIR.SZ
+uiAttr            rmb 1
+uiOptions         rmb PDSIZE-PD.OPT
+uiMiddle          rmb 4        ; RBF position after 48 live names
+uiNames           rmb 96*32    ; type, name (29 bytes), terminator, spare
+; Mutually exclusive scratch. Seek rebuilds the chip image here.
+; CCT_SelectList stages paths here only while no rebuild is active.
+; Keep the live playlist and the visible names outside this area.
+seekImage         rmb 1024
+      rmb 1                    ; NUL after a full staged playlist
+browseList        rmb 1        ; only during an explicit Browse load
+uiPaused          rmb 1        ; stopped with the song still loaded
+seekPart          rmb 1        ; ticks past seekBase, 0..59
+uiBookmark        rmb 4        ; tentative RBF offset in the last parent
+uiFind            rmb 1        ; looking for the folder we just left
+uiFrame           rmb 540      ; six rows plus cursor positioning
+; JoinPath runs after reading a key and before painting, or during
+; folder lookahead before playback. Copy any accepted path before
+; returning to the panel. No candidate lives across a frame.
+uiCandidate       equ uiFrame
+uiListError       rmb 2        ; message pointer only when uiProblem = 2
+uiSignal          rmb 1        ; intercepted signal, BREAK takes precedence
+uiDeferred        rmb 1        ; refill input or sole reaped-launcher ownership
+uiDetachExit      rmb 1        ; launcher is about to exit for ordinary Finish
+; Duration scan during CCT load only. No playback clocks or mappings of its own.
+cctResume         rmb 1        ; skip 0..2 operands, resume a wait, or negative if off
+cctLow            rmb 1        ; low byte of a split $61 wait
+cctFraction       rmb 2        ; samples beyond the last whole display second
+cctSeconds        rmb 2        ; publish to uiTotal only at the first $66
       rmb 256                  ; stack headroom for nested user calls
 ; End of Variables
 ; -----------------------------------------------------
@@ -224,34 +332,36 @@ strPlayingFrozen        FCN   "\r\nPlaying... (Press BREAK to stop)\r\n"
 strPlayComplete         FCN   "\x03\rPlayback complete!\r\n"
 strPlayAborted          FCN   "\x03\rPlayback aborted.\r\n"
 
-strUsageMsg            	FCC   "Syntax: cctplay [-i] [-psg <slot>] [-gmc <slot>] [-l <0-9 | 'f'>] <filename>\r\n\n"
-            		FCC 	"    -i = Display information about supported formats, soundchips, and hardware.\r\n"
-            		FCC   "    -l = Set number of times to play looped section for VGMs that use one.\r\n"
-				FCC 	"         Valid values are 0 through 9, or 'F' to loop forever. (Default is 1)\r\n"
-				FCC 	"  -gmc = Specify an MPI slot for the Game Master Cartridge. (Default is Slot 1)\r\n"
-				FCC 	"  -psg = Specify an MPI slot for the CocoPSG. (Default is Slot 2)\r\n\n"
-				FCC 	" (Specifying an MPI slot for each device allows you to have them both connected\r\n"
-				FCC  	"  at the same time and in the slots you choose. This lets you to do things like\r\n"
-				FCC 	"  creating a playlist that mixes music for different supported soundchips. The\r\n"
-				FCC 	"  player will then automatically route each track to the appropriate device!)\r\n"
-strUsageMsgSz 		EQU 	*-strUsageMsg
+* Bare cctplay prints one page between Todd's introduction and thanks.
+* I$Write takes a byte count, so use FCC throughout, including blank lines.
+strUsageMsg             FCC   "cctplay [options] file     Play VGM, CCT or M3U\r\n"
+                        FCC   "cctplay -i                 Formats, hardware, playlists\r\n"
+                        FCC   "  -l 0-9 or -l F           VGM loop repeats (default 1, F forever)\r\n"
+                        FCC   "  -gmc 1-4   -psg 1-4      MPI slots (GMC default 1, CoCoPSG 2)\r\n"
+                        FCC   "\r\n"
+                        FCC   "While playing              Space pause/resume. BREAK stops.\r\n"
+                        FCC   "  Left / Right             Tap previous/next song. Hold to seek.\r\n"
+                        FCC   "  B                        Toggle Browse.\r\n"
+                        FCC   "  Q then S / F / B         Stop / finish track in background / back\r\n"
+                        FCC   "\r\n"
+                        FCC   "In Browse                  Up / Down move.  Enter opens or plays.\r\n"
+                        FCC   "  Shift-Up / Shift-Down    Page up/down. [..] parent.\r\n"
+                        FCC   "  Shift-Left / Shift-Right First/last folder entry\r\n"
+                        FCC   "\r\n"
+                        FCC   "cctplay song.vgm &         Background play. Shell keeps keyboard.\r\n"
+strUsageMsgSz           EQU   *-strUsageMsg
 
-strFileTypeInfo  		FCB 	$0C
-				FCC   "CoCo ChipTunes Player 1.6 supports the .VGM, .CCT, and .M3U file formats.\r\n\n"
-		  		FCC 	"The VGM file format covers a wide range of soundchips, but only a few of them\r\n"
-		  		FCC 	"are supported using existing CoCo addons. These include:\r\n\n"
-		  		FCC 	"   - YM3812/YMF262 (MEGA-mini MPI)\r\n"
-		  		FCC 	"   - YM2149/AY-3-8910 (CocoPSG @ 1 or 2 MHz)\r\n"
-		  		FCC 	"   - SN76489 (Game Master Cartridge @ 4 MHz)\r\n\n"
-		  		FCC 	"CCT files are CoCo-specific chiptunes designed for Ed Snider's own custom Coco\r\n"
-		  		FCC 	"ChipTunes Player for use with his MEGA-mini MPI and CocoPSG hardware.\r\n\n"
-                        FCC   "M3U is automatic. Start #EXTM3U then CR, one OS-9 path per CR.\r\n"
-                        FCC   "Ordinary names 29, paths 254 bytes. Dot directories follow OS-9.\r\n"
-                        FCC   "Use /, no spaces or commas. # at line start is a comment.\r\n\n"
-		  		FCC 	"NOTE ON CLOCK SPEEDS: VGM files are often created for hardware with slightly\r\n"
-		  		FCC 	"different clock speeds than our CoCo accessories. Notes may sound a bit off-key\r\n"
-		  		FCC 	"or play a bit faster or slower than normal. There are various tools online that\r\n"
-		  		FCC 	"can attempt to convert these files to match your own hardware's clock speed.\r\n"
+strFileTypeInfo         FCB   $0C
+                        FCC   "CoCo ChipTunes Player 1.6\r\n\n"
+                        FCC   "VGM hardware\r\n"
+                        FCC   "   YM3812/YMF262       MEGA-mini MPI\r\n"
+                        FCC   "   YM2149/AY-3-8910    CoCoPSG @ 1 or 2 MHz\r\n"
+                        FCC   "   SN76489             Game Master Cartridge @ 4 MHz\r\n\n"
+                        FCC   "CCT: Ed Snider's ChipTunes Player (MEGA-mini MPI or CoCoPSG).\r\n\n"
+                        FCC   "M3U: #EXTM3U then CR, one OS-9 path per CR.\r\n"
+                        FCC   "Ordinary names 29, paths 254 bytes. OS-9 dot dirs.\r\n"
+                        FCC   "Use /, no spaces or commas. # begins a comment line.\r\n\n"
+                        FCC   "Different chip clocks can change pitch or speed. Check the VGM clock.\r\n"
 strFileTypeInfoSz 	EQU 	*-strFileTypeInfo
 
 strNewLine              FCN   "\r\n"
@@ -322,6 +432,21 @@ START_EXEC
       lda   #4                ; Mega Mini virtual OPL slot
       sta   <mpiOPL
 
+; The player owns one optional browser path. Start closed even if
+; we fail before reaching the first song or open a background job.
+      clr browseList,U
+      clr uiPaused,U
+      clr seekPart,U
+      clr uiSignal,U
+      clr uiDeferred,U
+      clr uiDetachExit,U
+      leax uiActive,U
+      ldb #uiEnd-uiActive
+CCT_UI_CLEAR
+      clr ,X+
+      decb
+      bne CCT_UI_CLEAR
+      dec <uiDir
       ; init some variables
       clra  
       sta  	<abortFlag
@@ -352,9 +477,28 @@ START_EXEC
       leax  SIGNAL_HANDLER,PCR
       os9   F$Icpt
       bcc   CCT_InterceptReady
+      ldx   <cmdlinePtr
+      ldx   ,X
+      cmpx  #CCT_WorkerTag
+      lbeq  LaunchExit        ; launcher still owns the sound path
       lbra  UNKNOWN_ERROR_EXIT
 CCT_InterceptReady
 
+; Only our forked copy has a binary prefix. It repeats Todd's
+; option parsing. Its own I$Open transfers the sound path before any
+; music file opens. The driver checks the actual parent independently.
+      ldx   <cmdlinePtr
+      ldd   ,X
+      cmpd  #CCT_WorkerTag
+      bne   CCT_Credits
+      inc   <uiWorker
+      leax  2,X
+      stx   <cmdlinePtr
+      lbsr  CCT_OpenPath
+      bcc   CCT_Parse
+      stb   <soundError       ; parent still owns the only sound path
+      lbra  CCT_StartupExit
+CCT_Credits
       ; display program info
       leax  strProgInfo,PCR
       lbsr  PRINT_STR_OS9
@@ -469,9 +613,23 @@ PARAMS_NO_MORE
 * Help and option parsing need no driver. Once we have a file name,
 * claim sound first. A second player must never reset a playing chip.
 * Keep ownership until the playlist ends or a stop cancels it.
+*******************************************************************************
+; Only the foreground Shell needs a waiting launcher. Background
+; and redirected playback continue directly in the original process.
+      tst   <uiWorker
+      bne   CCT_WorkerReady
       lbsr  CCT_OPEN_SOUND
       lbcs  CCT_OPEN_ERROR
       pshs  X
+      lbsr  CCT_Interactive
+      tst   <uiActive
+      beq   CCT_Detect
+      lbra  CCT_Launch
+CCT_WorkerReady
+      pshs  X
+      lda   #1
+      sta   <uiActive
+      inc   <uiQuiet
 CCT_Detect
       lbsr  DETECT_OPL_CHIP
       puls  X
@@ -544,6 +702,7 @@ VGM_HEADER_ALREADY_LOADED
       ; Only a VGM with a loop point can set this count. For CCT, $66
       ; must end the song even if the preceding track had a loop.
       clr   vgmLoopCount,U
+      clr   <uiCCT
       clr   gd3TagFlag,U
       clr   vgmSongLengthMins,U
       clr   vgmSongLengthSecs,U
@@ -824,8 +983,9 @@ VGM_ERROR_PRINT_RESULT
 * Preserve U. D,Y and flags otherwise scratch.
 *
 * These offsets, counts and math temporaries are loader scratch. Once
-* loaded, the decoder uses the block map and saved loop position.
-* No printing or chip I/O here.
+* loaded, the decoder uses the block map and saved loop position. A
+* Browse probe may reuse the scratch but must leave the playing chip,
+* its clock, loop state and mappings alone. No printing or chip I/O here.
 *******************************************************************************
 VGM_MinHeader equ 64
 VGM_HeaderSize equ u16Value    ; usable bytes in this read, before music
@@ -1055,7 +1215,7 @@ VGM_NoClock
       clrb
       rts
 
-; Test for #EXTM3U followed by CR.
+; Direct open and Browse both test for #EXTM3U followed by CR.
 ; User state. X = buffer, Y = bytes actually read. Return Z on a
 ; match. Preserve registers, especially Y for the next format check.
 CCT_IsPlaylist
@@ -1076,7 +1236,8 @@ PlaylistShort
       rts
 
 *******************************************************************************
-* A CCT has no VGM signature. Check the header before selecting a chip.
+* A CCT has no VGM signature. Check the same fields when opening a
+* song and when Browse asks whether it can replace the current one.
 * User state. A = open path, X = header, Y = bytes read. Return B =
 * chip (1 OPL3, 2 OPL2, 3 PSG) on success. Carry set returns B = OS-9
 * error or zero for an invalid header. Preserve X,Y,U. The caller
@@ -1144,6 +1305,7 @@ CCT_BadHeader
 
 ; -------- CCT format file loader --------
 CCT_LOADER
+      inc <uiCCT
       lda   <songFilePath
       bsr   CCT_CheckHeader
       bcc   CCT_HeaderReady
@@ -1245,7 +1407,14 @@ CCT_LOADER_AUTHOR_NAME_DONE
       lbcs  READ_ERROR_EXIT
       ldu   <uRegImage              ; restore original value 
 
-      ; initialize pointers and counters for read loop 
+; The duration scan can lose most of its CPU time to competing RBF
+; reads. Borrow the same priority as initial queue fill for this load
+; only. Restore before starting sound, even for a very short score.
+      lbsr  CCT_BeginDuration
+      tst   cctResume,U
+      bmi   CCT_ReadScore
+      lbsr  CCT_SeekPriority
+CCT_ReadScore
       ldb   <vgmBlockCount
       stb   <blockCounter
       leax  vgmBlockMap,U
@@ -1260,6 +1429,7 @@ CCT_LOADER_REQUEST_NEXT_BLOCK
       dec   <blockCounter
       bne   CCT_LOADER_REQUEST_NEXT_BLOCK
 CCT_LOADER_READ_FILE_EOF
+      lbsr  CCT_NormalPriority
       ; close the song file path since we are done with it now
       lda  	<songFilePath
       os9  	I$Close 
@@ -1298,9 +1468,16 @@ PLAY_VGM_DATA
 
       tst   <abortFlag
       lbne  EXIT_DEALLOCATE_RAM
+      clr   <uiQuiet
+      tst   <uiActive
+      beq   CCT_PLAIN
+      lbsr  CCT_PanelStart
+      bra   CCT_PLAYER_READY
+CCT_PLAIN
       leax  strPlayingFrozen,PCR
       lbsr  PRINT_STR_OS9
 
+CCT_PLAYER_READY
       ; what type of chip are we playing to?
       lda  	<vgmChipType
       cmpa  #3
@@ -1419,7 +1596,7 @@ VGM_WAIT_SAMPLES
 ; User state, A = $62, Y = next command. Preserve X and U.
 ; Return total samples in D to the same fractional clock. At most
 ; 11,760 samples add at most 16 ticks to a gap below 4096 ticks.
-; Group waits to reduce refill time.
+; In the loaded Browse test grouping reduced fill from 107 to 95 s.
 ; IRQ timing and the 24-block reserve stay unchanged.
 VGM_CMD_WAIT_735
       pshs  X
@@ -1667,14 +1844,24 @@ CCT_Endless
       tst   loopNeedsWait,U
       bne   CCT_NoProgress
       inc   loopNeedsWait,U
+      ; Measure the same complete pass during playback and a seek.
+      ; Only the clock needs a marker. The silent reader needs the
+      ; start time below so it can recognize a repeating rest.
       tst   quietLoop,U
       beq   CCT_MarkLoop
       lbsr  CCT_GroupRest
       bcs   CCT_NoRepeat
 CCT_MarkLoop
+      ldd   <seekLeft
+      bne   CCT_SaveLoop
+      tst   vgmLoopCount,U
+      beq   CCT_NoRepeat      ; paused Finish reached its target inside GroupRest
       ldb   #CCT_Loop
       lbsr  CCT_QUEUE
       bcs   CCT_NoRepeat      ; queue failure already recorded in playError
+      tst   vgmLoopCount,U
+      beq   CCT_NoRepeat      ; Finish while waiting for queue space
+CCT_SaveLoop
       ldd   <songTick
       std   loopTick,U
       ldd   <samplesLeft
@@ -1719,11 +1906,15 @@ CCT_RestLength
       subd  loopFraction,U
       puls  X
       bls   CCT_RestDone      ; need a positive, complete pass
+      pshs  X
+      ldx   <seekLeft
+      puls  X
+      lbne  CCT_SeekRest      ; D = one complete pass in samples
       ; Once a whole repeat contains only waits, rereading it
       ; cannot change a register. A split $61 would otherwise map
-      ; two blocks per group during a silent repeat.
+      ; two blocks per group while the listener waits for a key.
       ; Keep the duration in X across the ordinary wait and queue
-      ; calls. Each group still has a deadline for the clock.
+      ; calls. Each group still has a deadline where Finish can stop.
       bsr   CCT_RestSpan
       pshs  X
       tfr   D,X
@@ -1733,18 +1924,24 @@ CCT_PlayRest
       tfr   X,D
       lbsr  CCT_WAIT_SAMPLES
       bcs   CCT_RestCancel
+      tst   vgmLoopCount,U    ; a timed slice can take F too
+      beq   CCT_RestFinish
       ldb   #CCT_Loop
       lbsr  CCT_QUEUE
       bcs   CCT_RestCancel
-      bra   CCT_PlayRest
+      tst   vgmLoopCount,U    ; F may have detached during either call
+      bne   CCT_PlayRest
+CCT_RestFinish
+      clrb
+      puls  X,PC
 CCT_RestCancel
       orcc  #1
       puls  X,PC
 
 ; User state. D = samples in one verified repeat. Preserve X,Y,U.
 ; Double only short passes, at most ten times. 735 becomes 1,470.
-; At 736 or above keep one pass and its own deadline. The clock
-; still receives a loop marker even when the repeat has no writes.
+; At 736 or above keep one pass and its own Finish deadline. Both
+; the live clock and the silent seek must use this same rule.
 CCT_RestSpan
       cmpd  #SamplesPerTick
       bhs   CCT_SpanReady
@@ -1856,7 +2053,13 @@ CCT_ADD_FRACTION
       leax  1,X
 CCT_KEEP_FRACTION
       std   <samplesLeft
+      cmpx  <songTick
+      bhs   CCT_SaveTick
+      inc   <uiWrap
+CCT_SaveTick
       stx   <songTick
+      ldd   <seekLeft
+      lbne  CCT_SeekWait       ; consumes the saved X just like the normal path
       tfr   X,D
       puls  X
       ; Endless playback has no final block to start the clock.
@@ -1921,6 +2124,8 @@ CCT_OPL_FIRST
       pshs  X
       ldx   <queueNext
       bne   CCT_CopyRun
+      ldx   <seekLeft
+      lbne  CCT_RememberRun
       bra   CCT_OPL_DONE
 CCT_CopyRun
       stb   <oplBank          ; CCT_QUEUE restores the operation in B
@@ -1966,6 +2171,8 @@ CCT_WRITE_PSG
 ; the fraction in samplesLeft for the next wait.
 CCT_QUEUE
       pshs  B,X,Y
+      ldx   <seekLeft
+      lbne  CCT_Remember
       ldx   <queueNext
       bne   CCT_PUT
 CCT_BORROW
@@ -1988,6 +2195,14 @@ CCT_MAP_QUEUE
       stx   <queueBase
       leay  CCT_Bytes-CCT_Record,X  ; CCT_PUT writes the final record
       sty   <queueLast
+; uiRows stays zero during initial fill and for background jobs.
+; $FFFF is beyond the end of every block, so both skip mid-block I/O.
+      ldd   #$FFFF
+      tst   <uiRows
+      beq   CCT_SET_CHECK
+      ldd   #CCT_KeyStep
+CCT_SET_CHECK
+      std   <uiCheck
 CCT_PUT
       ldd   <songTick
       ldy   <samplesLeft
@@ -2013,6 +2228,13 @@ CCT_ON_TICK
       subd  <queueBase
       cmpd  #CCT_Bytes
       bhs   CCT_PUBLISH
+; A disk reader can stretch a single 1,600-record refill over
+; several seconds. Check between groups, never in the tight OPL
+; copy loop. D is already the byte offset. A group can cross
+; a checkpoint, so compare for >= instead of exact equality.
+CCT_KeyStep equ 240*CCT_Record
+      cmpd  <uiCheck
+      bhs   CCT_MID_BLOCK
       bra   CCT_ACCEPTED
 CCT_PUBLISH
       ldd   <songTick
@@ -2023,22 +2245,90 @@ CCT_PUBLISH
       cmpa  #CCT_End
       beq   CCT_StartQueue
       cmpa  #CCT_Slice
-      bne   CCT_HAND_OFF
+      beq   CCT_StartQueue
+; After Space we can also start at a full block boundary with at least
+; three seconds of score queued. Publish still hands over the entire
+; block. The producer keeps filling at seek priority until the normal
+; panel reserve is available. A short song starts at its end marker.
+; User state. U retained. X = 1 requests Start, never inserts End.
+      tst   <resumeFill
+      beq   CCT_HAND_OFF
+      ldd   <lastEvent
+      cmpd  #CCT_LeadTicks
+      blo   CCT_HAND_OFF
 CCT_StartQueue
+      clr   <resumeFill
       leax  1,X
 CCT_HAND_OFF
       ldb   #CCT_Publish
       lda   <soundPath
       os9   I$SetStt
       lbcs  CCT_QUEUE_ERROR
+; After publication the driver owns the block. A mid-block check
+; joins here with the partial block still mapped by the producer.
+; Below half full, only the quit question can interrupt refill.
+CCT_CHECK_KEYS
+      tst   <uiActive
+      beq   CCT_ACCEPTED
+      lda   #12
+      lbsr  CCT_Panel
 CCT_ACCEPTED
       clrb
       puls  B,X,Y,PC
 CCT_QUEUE_ERROR
+      ; Finish may have reached an earlier queued loop while we
+      ; were borrowing or publishing. Only Done is a clean exit.
+      cmpb  #E$NotRdy         ; driver reports an inactive queue
+      bne   CCT_QueueFailed
+      tst   <uiFinish
+      beq   CCT_QueueFailed
+      pshs  B
+      lda   <soundPath
+      ldb   #CCT_Status
+      os9   I$GetStt
+      bcs   CCT_KeepError
+      tfr   X,D
+      cmpb  #CCT_Done
+      bne   CCT_KeepError
+      leas  1,S
+      bra   CCT_QUEUE_CANCEL
+CCT_KeepError
+      puls  B
+CCT_QueueFailed
       lbsr  CCT_SOUND_ERROR
 CCT_QUEUE_CANCEL
       orcc  #1
       puls  B,X,Y,PC
+
+*******************************************************************************
+* Checking the keyboard while filling a block
+*
+* At 240 records we make at most six extra checks per block. In the
+* disk-first test the slowest of five keys reached the handler in
+* 0.99 s instead of 4.21 s. This is a spacing in records, not a timer.
+* Avoid repainting on every check. A held arrow or open directory needs
+* work without a key. SS.Ready reports no input by setting carry.
+*
+* User state. D = bytes filled. queueNext holds the write cursor.
+* CCT_QUEUE saved B,X,Y. D,X,Y and flags scratch, U preserved.
+* Return via CCT_ACCEPTED with carry clear. The panel may set
+* abortFlag. Normal cancellation unmaps the unfinished block.
+*******************************************************************************
+CCT_MID_BLOCK
+      addd  #CCT_KeyStep
+      std   <uiCheck
+      tst   <uiActive
+      beq   CCT_ACCEPTED
+      tst   <uiKey            ; deferred during refill, already read from SCF
+      bne   CCT_CHECK_KEYS
+      tst   <uiArrow
+      bne   CCT_CHECK_KEYS
+      tst   <uiDir
+      bpl   CCT_CHECK_KEYS
+      ldd   #SS.Ready
+      os9   I$GetStt
+      bcs   CCT_ACCEPTED
+      bra   CCT_CHECK_KEYS
 
 ; Release our view, leaving the physical block with the driver.
 ; User state. Preserve X,Y,U. D and flags scratch. A failed clear
@@ -2060,9 +2350,16 @@ CCT_PAUSE
       pshs  X
       ldx   #2
       os9   F$Sleep
-      bcc   CCT_PAUSED
+      bcc   CCT_PauseReady
       tst   <abortFlag
       beq   CCT_PAUSED
+      clrb
+      bra   CCT_PAUSED
+CCT_PauseReady
+      tst   <uiActive
+      beq   CCT_PAUSED
+      clra                     ; full queue or draining, no refill pending
+      lbsr  CCT_Panel
       clrb
 CCT_PAUSED
       puls  X,PC
@@ -2077,10 +2374,15 @@ CCT_PAUSED
 ; User state. D,X,Y scratch. U preserved. Check playError for decode
 ; errors and abortFlag for a stop request before queuing the final record.
 CCT_FINISH
+; An unknown-length song can end before a forward target.
+; End normally without emitting the skipped register history.
+      clr   <seekLeft
+      clr   <seekLeft+1
       ldx   <playError
       bne   CCT_CANCEL
       tst   <abortFlag
       bne   CCT_CANCEL
+      lbsr  CCT_Duration
       ldb   #CCT_End
       lbsr  CCT_QUEUE
       bcs   CCT_CANCEL
@@ -2094,6 +2396,7 @@ CCT_DRAIN
       tfr   X,D                ; ignore display reserve in A
       cmpb  #CCT_Done
       bne   CCT_StillPlaying
+      lbsr  CCT_CompleteBar
       bra   CCT_CANCEL
 CCT_StillPlaying
       cmpb  #CCT_Running
@@ -2103,6 +2406,7 @@ CCT_StillPlaying
 CCT_DRAIN_ERROR
       bsr   CCT_SOUND_ERROR
 CCT_CANCEL
+      lbsr  CCT_NormalPriority
       ldx   <queueNext
       beq   CCT_STOP_CLOCK
       bsr   CCT_CLEAR_QUEUE
@@ -2123,6 +2427,7 @@ CCT_UNDERRUN
 ; abortFlag (and the foreground signal latch) remain independent.
 ; X/flags scratch. Return carry set; no playback resumes on failure.
 CCT_SOUND_ERROR
+      clr   <uiChange         ; abandon a pending seek or switch
       tst   <soundError
       bne   CCT_SoundReason
       stb   <soundError
@@ -2159,6 +2464,9 @@ CCT_OPEN_SOUND
 OpenReturn
       puls  X,PC
 
+; The interactive worker opens its own path while the launcher
+; still has the modules linked. CCTOut returns the Shell wait flag
+; in Y on first open. The worker already knows it is interactive.
 ; User state, U preserved, D/X/Y scratch. Carry/B report open errors.
 CCT_OpenPath
       ; A busy disk reader can hold a system page briefly. After
@@ -2187,6 +2495,8 @@ OpenError
       bra   OpenDone
 PathReady
       sta   <soundPath
+      tfr   Y,D
+      stb   <uiActive
       clrb
 OpenDone
       leas  1,S
@@ -2196,7 +2506,7 @@ OpenDone
 ; never at a loop point. D,X,Y scratch. Failure goes to load cleanup.
 CCT_START_CHIP
       clr   quietLoop,U
-      clr   loopNeedsWait,U   ; a new song starts a fresh pass
+      clr   loopNeedsWait,U   ; new song or seek starts a fresh pass
       sta   <playSlot
       tfr   D,X
       lda   <oplDetectFlag
@@ -2208,27 +2518,51 @@ CCT_START_CHIP
       lbcs  CCT_OPEN_ERROR
       clra
       clrb
+      clr   <uiWrap
       std   <songTick
       std   <samplesLeft
       std   blockTick,U
       std   <lastEvent
       std   <eventValue
       std   <queueNext
+; A paused track can resume between seconds. Count a short first
+; second in the silent decoder. For example, at 5s + 17 ticks,
+; start with 43 ticks and count down six seconds (317 real ticks).
+      tst   seekPart,U
+      beq   CCT_ClockReady
+      ldb   #60
+      subb  seekPart,U
+      stb   <songTick+1
+CCT_ClockReady
       rts
 CCT_OPEN_ERROR
       stb   <soundError
       leax  strSoundOpen,PCR
       lbsr  PRINT_STR_OS9
+      tst   <soundPath        ; later failures still need normal teardown
+      lbmi  CCT_StartupExit
       lbra  CCT_LOAD_ERROR
 
 ; ------------------------------
 ; Error output section
 ; ------------------------------
+; A failed successor has no first frame. Give Shell its cursor back
+; before printing the error, or the final erase can wipe the message.
+; User state. Recover U from the direct page after file operations.
+; Preserve D/X/Y (error code and text pointer), flags scratch.
 CCT_LoadFailed
       ldu   <uRegImage
+      clr   <uiQuiet
+      tst   <uiRows
+      beq   CCT_NoView
+      pshs  D,X,Y
+      lbsr  CCT_PanelEnd
+      puls  D,X,Y
+CCT_NoView
       rts
 
 UNKNOWN_ERROR_EXIT
+      clr <uiChange
       lbsr CCT_LoadFailed
       leax  strErrorUnknown,PCR
       lbsr  PRINT_STR_OS9
@@ -2295,6 +2629,7 @@ CCT_LOAD_ERROR
 ; for last close. Neither result changes the cancellation signal.
 CCT_ReturnSong
       ldu   <uRegImage
+      lbsr  CCT_NormalPriority ; an interrupted load can bypass the normal close
       tst   vgmBlockMap,U
       beq   CCT_SongFreed
       ldx   #0
@@ -2328,8 +2663,8 @@ INVALID_FILE_ERROR_EXIT
       lbsr  PRINT_STR_OS9
       lbra  EXIT_CLOSE_ALL_PATHS
 
-; User state. No filename means no sound claim.
-; Restore U from the direct page. I$Write can block on stdout.
+; User state. No filename means no sound claim, worker or console mode
+; change. Restore U from the direct page. I$Write can block on stdout.
 ; Keep Todd's best-effort output on a closed path. D/X/Y/CC are scratch.
 ; Both help paths leave through EXIT_TO_OS9 without reading a key.
 USAGE_HELP_EXIT
@@ -2362,6 +2697,44 @@ VGM_SN76489_END
 VGM_OPL_END
 PLAY_DONE_RESET_STATES
       lbsr  CCT_FINISH
+      ldx   <playError
+      bne   CCT_EndView
+; Space also works at the quit question. Keep the prompt and
+; its return view until the listener chooses B, S or F.
+      tst   uiPaused,U
+      bne   CCT_KeepView
+; The panel owns the directory independently of the song. A good
+; switch or natural end in Browse keeps the rows and path. A real
+; stop still restores the cursor before any exit message.
+      lda   <uiMode
+      cmpa  #CCT_QuitView
+      bne   CCT_CheckView
+      lda   <uiReturn         ; song ended while Q was unanswered
+      sta   <uiMode
+CCT_CheckView
+; Keep the main view across a clean handoff. uiNext is the same
+; lookahead for M3U and folder playback. The old pixels need no
+; song memory, so release the blocks normally. CCT_Panel waits for
+; Running before replacing them. Stop and final EOF restore Shell.
+      tsta
+      bne   CCT_CheckBrowse
+      tst   <uiChange         ; arrow key, including Left on the last song
+      bne   CCT_KeepView
+      tst   <abortFlag
+      bne   CCT_EndView
+      ldx   <uiNext
+      bne   CCT_KeepView
+      bra   CCT_EndView
+CCT_CheckBrowse
+      cmpa  #CCT_BrowseView
+      bne   CCT_EndView
+      tst   <uiChange
+      bne   CCT_KeepView
+      tst   <abortFlag
+      beq   CCT_KeepView
+CCT_EndView
+      lbsr  CCT_PanelEnd
+CCT_KeepView
       ; The decoder has stopped the chip. Report the saved F$MapBlk
       ; error now, separately from reaching the end of the song data.
       ldb   <mapError
@@ -2370,6 +2743,13 @@ PLAY_DONE_RESET_STATES
       beq   CCT_PLAY_RESULT
       lbsr  CCT_UNMAP_BLOCK
 CCT_PLAY_RESULT
+; Seek keeps the song and queue blocks. Rebuild the queued music
+; after unmapping. Never override a signal or a failed sound request.
+      lda   <uiChange
+      cmpa  #2
+      lbeq  CCT_SeekBegin
+      tst   <uiChange
+      bne   EXIT_DEALLOCATE_RAM
       ldx   <playError
       beq   CCT_CheckStop
       lbsr  PRINT_STR_OS9
@@ -2384,7 +2764,11 @@ EXIT_DEALLOCATE_RAM
       bcs   EXIT_CLOSE_ALL_PATHS
 
 EXIT_CHECK_ABORT_FLAG
+      tst   <uiChange
+      lbne  CCT_Switch
       tst   <abortFlag
+      bne   EXIT_CLOSE_ALL_PATHS
+      tst   <uiFinish
       bne   EXIT_CLOSE_ALL_PATHS
 EXIT_CHECK_PLAYLIST
       lda   <playlistFlag
@@ -2407,9 +2791,28 @@ EXIT_CHECK_PLAYLIST_FOUND
 	beq 	EXIT_PRINT_COMPLETE_MSG  	; yep, we are all done then 
 	; nope, more entries left. update ptrs and jump back up to play next track 
       stx  	<playlistPtr
+      lda <uiActive
+      sta <uiQuiet
       lbra  VGM_OPEN_FILE
 
 EXIT_PRINT_COMPLETE_MSG
+; A Browse selection can have a successor even with the panel folded.
+; Only clean completion reaches here. Q/F and stop have already left.
+; Copy the lookahead before PanelStart reuses its storage.
+      tst   <playlistFlag
+      bne   CCT_LastSong
+      ldx   <uiNext
+      beq   CCT_LastSong
+      leay  uiPlaying,U
+      lbsr  CCT_PathCopy
+      leax  uiPlaying,U
+      lda   <uiActive
+      sta   <uiQuiet
+      lbra  VGM_OPEN_FILE
+CCT_LastSong
+      lda   <uiMode
+      cmpa  #CCT_BrowseView
+      lbeq  CCT_IdleBrowse
       leax  strPlayComplete,PCR
       lbsr  PRINT_STR_OS9
 EXIT_CLOSE_ALL_PATHS
@@ -2425,15 +2828,41 @@ EXIT_CLOSE_ALL_PATHS_SKIP_PLAYLIST
       lbrn  EXIT_CLOSE_ALL_PATHS          ; delay 5 cycles 
 EXIT_CLOSE_ALL_PATHS_SKIP_SONG
 EXIT_TO_OS9
+; A later loader error or signal can abandon a retained view.
+; PanelEnd is harmless when the rows and directory are already gone.
       ldu   <uRegImage
+      lbsr  CCT_PanelEnd
       lda   <soundPath
-      bmi   CCT_ExitStatus
+      bmi   CCT_ExitKeys
       os9   I$Close
-      bcc   CCT_ExitStatus
+      bcc   CCT_ExitKeys
       tst   <soundError       ; Close must not replace a loader error
-      bne   CCT_ExitStatus
+      bne   CCT_ExitKeys
       stb   <soundError
-CCT_ExitStatus
+CCT_ExitKeys
+      tst   <uiFinish
+      bne   EXIT_TO_OS9_SKIP_KEY_CLEAR
+      tst   <uiActive         ; a background player leaves STDIN alone
+      beq   EXIT_TO_OS9_SKIP_KEY_CLEAR
+      bra   CCT_CheckBreak
+
+; User state. A failed start or final launcher cleanup has no
+; player panel left. The caller saved the exit status in soundError.
+; Allow a final VTIO scan before returning to Shell. A recorded
+; BREAK authorizes this worker's cleanup. The sole launcher also
+; checks for a quit byte after reaping the child. Never consume
+; another process's input.
+CCT_StartupExit
+      ldx   #3
+      os9   F$Sleep
+CCT_CheckBreak
+      lda   uiSignal,U
+      cmpa  #S$Abort
+      bne   EXIT_TO_OS9_SKIP_KEY_CLEAR
+CCT_KeyboardExit
+      lbsr  CCT_BreakKeys
+      lbsr  CCT_NormalPriority
+EXIT_TO_OS9_SKIP_KEY_CLEAR
       ldb   <soundError
       os9   F$Exit
 
@@ -2470,6 +2899,13 @@ CCT_READ_MAPPED
       lda   <songFilePath
       os9   I$Read
       pshs  CC,B,Y            ; unmap even on error, then recover the result
+      bcs   CCT_ReadUnmap
+      tst   <uiCCT            ; VGM uses its header or the normal end marker
+      beq   CCT_ReadUnmap
+      tst   cctResume,U
+      bmi   CCT_ReadUnmap
+      lbsr  CCT_MeasureBlock  ; inspect only the Y bytes just read
+CCT_ReadUnmap
       lbsr  CCT_UNMAP_BLOCK
       puls  CC,B,Y
       lbcs  READ_ERROR_EXIT
@@ -2554,9 +2990,14 @@ CCT_UnmapStop
       ldb   #CCT_Stop
       lda   <soundPath
       os9   I$SetStt          ; last close also stops a failed request
+      lbsr  CCT_NormalPriority
+      lbsr  CCT_PanelEnd
+      tst   <uiFinish
+      lbne  CCT_ExitKeys      ; detached worker has no console
+      clr   <uiQuiet
       leax  strUnmapError,PCR
       lbsr  PRINT_STR_OS9
-      lbra  CCT_ExitStatus      ; preserve the first OS-9 error
+      lbra  CCT_ExitKeys      ; preserve the first OS-9 error
 
 *******************************************************************************
 * Probing and resetting the OPL chip
@@ -2593,7 +3034,49 @@ OPL_RESET
       puls  CC
       lbra  BURN_CYCLES
 
+; User signal intercept, U = process data, B = signal. A waiting
+; launcher has no music files or mappings. Its child sends Detach
+; only after adopting sound and closing the console. The Break
+; variant reports a signal received there. Ordinary Finish exits
+; directly so a notification just before F$Wait cannot be missed.
+; With cancellation, forward it now, then return to the wait loop.
+; The worker must complete teardown before Shell gets the prompt.
+; Mark the ordinary exit before checking the signal latch. A later
+; cancellation intercept must abandon that exit and wait instead.
 SIGNAL_HANDLER
+      cmpb  #CCT_Detach
+      beq   CCT_DetachSignal
+      cmpb  #CCT_DetachBreak
+      bne   CCT_NormalSignal
+      tst   uiChild,U
+      beq   CCT_IgnoreSignal
+      ldb   #S$Abort
+      stb   uiSignal,U
+CCT_DetachSignal
+      tst   uiChild,U
+      beq   CCT_IgnoreSignal
+      inc   uiDetachExit,U
+      ldb   uiSignal,U
+      beq   CCT_DetachExit
+      clr   uiDetachExit,U
+      lbsr  CCT_Forward
+      bra   CCT_IgnoreSignal  ; F$Wait collects the worker and its exit status
+
+; User state after F$Wait. U and DP = launcher data. The worker
+; has completed its exit, so only the launcher has a player
+; keyboard path. Adopt the reader with a zero-byte read. Even
+; without a delivered signal, TailDeferred requires a queued quit
+; byte before consuming a prefix. Preserve soundError.
+CCT_LaunchKeys
+      inc   uiDeferred,U
+      clra
+      ldy   #0
+      os9   I$Read
+      lbra  CCT_KeyboardExit
+CCT_DetachExit
+      clrb
+      os9   F$Exit
+CCT_NormalSignal
       cmpb  #S$Intrpt
       beq   SIGNAL_HANDLER_ABORT
       cmpb  #S$Abort
@@ -2603,10 +3086,44 @@ CCT_IgnoreSignal
 
 SIGNAL_HANDLER_ABORT
       ; F$Icpt supplies U and the signal in B. DP can differ.
-      ; Latch BREAK or interrupt here. The decoder can safely unmap and
-      ; close its paths once the interrupted operation returns.
+      ; Every signal stops the decoder. Keep a recorded BREAK even
+      ; if an interrupt follows it. The exit needs the real keyboard
+      ; cancellation to remove the quit byte.
       stb   abortFlag,U
-      rti
+      lda   uiSignal,U
+      cmpa  #S$Abort
+      beq   CCT_SignalRecorded
+      stb   uiSignal,U
+CCT_SignalRecorded
+      tst   uiDetachExit,U
+      beq   CCT_IgnoreSignal
+      ; Cancellation reached the launcher while its detach intercept
+      ; was about to exit. Do not return to the interrupted F$Exit
+      ; path. Only this launcher sets uiDetachExit; its child is
+      ; still unreaped. Clear the mark before entering LaunchWait
+      ; so subsequent signals use the normal RTI path. F$Icpt
+      ; supplied U; restore DP for the wait loop. Like ordinary
+      ; detach, this path never resumes the intercept frames.
+      ; LaunchWait reaps, cleans the keys and exits.
+      clr   uiDetachExit,U
+      tfr   U,D
+      tfr   A,DP
+      lbra  LaunchWait
+
+; User state. A = local cancellation ($FF), local error (1), or
+; zero when clearing a completed local change. B/X/Y/U preserved.
+; A signal can arrive between the check and the store. Keep its
+; own latch, then restore it if the local write raced the handler.
+; A later signal still has its own latch even during this routine.
+; Return Z if no stop is pending.
+CCT_LocalAbort
+      sta   <abortFlag
+      lda   uiSignal,U
+      beq   LocalAbortDone
+      sta   <abortFlag
+LocalAbortDone
+      tst   <abortFlag
+      rts
 
 ; ----------------------------------------
 ; convert coco ASCII text to regular ASCII
@@ -2632,6 +3149,10 @@ CONVERT_COCO_ASCII_SKIP
 ; Entry: X = pointer to NULL terminated string 
 ; ------------------------------------------------------
 PRINT_STR_OS9
+      tst <uiQuiet
+      beq CCT_PRINT
+      rts
+CCT_PRINT
       pshs  Y,X,D 
 
       ; first find length 
@@ -2661,6 +3182,10 @@ PRINT_STR_OS9_SKIP_LENGTH
 ; do a CR+LF for a new line 
 ; --------------------------------
 PRINT_NEWLINE_OS9
+      tst <uiQuiet
+      beq CCT_NEWLINE
+      rts
+CCT_NEWLINE
       pshs  Y,X,D 
       lda   #STDOUT
       ldy   #2
@@ -2701,10 +3226,13 @@ PRINT_LOADING_MSG_SINGLE_FILE
       lbsr  PRINT_STR_OS9
 
 PRINT_LOADING_MSG_FILENAME
+      tst <uiQuiet
+      bne CCT_NO_FILENAME
       ldx   <filenamePtr
       lda   #STDOUT 
       ldy   #256        ; max 256 chars 
       os9   I$WritLn
+CCT_NO_FILENAME
 
       puls  D,X,Y,PC 
 
@@ -3104,7 +3632,12 @@ LOAD_PLAYLIST_ENTRIES
       ldu   <uRegImage
       lbcs  LOAD_PLAYLIST_ENTRIES_ERROR
 
+      ; Stage a Browse candidate without touching the live paths.
       leay  playlistBuffer,U
+      tst   browseList,U
+      beq   PlaylistDestination
+      leay  seekImage,U
+PlaylistDestination
       sty   <playlistPtr
       ldd   #0
       std   <playlistByteTotal
@@ -3215,6 +3748,10 @@ PlaylistDelimiter
       incb                    ; packed length includes the CR
       clra
       tfr   D,Y
+      tst   browseList,U
+      beq   PlaylistCount
+      lbsr  CCT_ListLine
+      bcs   PlaylistLong
 PlaylistCount
       ; Check both limits before copying. A short path can exhaust
       ; the entry counter before the buffer fills.
@@ -3659,7 +4196,8 @@ CALCULATE_SONG_LENGTH_MINUTE_DIV_DONE
 ; User state. X points at vgmLoopOffset, the checked music offset.
 ; Divide by 8192 in place. Return the block index in the high word
 ; and byte offset in the low word. D,Y scratch. Preserve X,U.
-; Carry set if the index would use the map's terminator.
+; Carry set if the index would use the map's terminator. A Browse
+; probe must never replace the current decoder's saved X and Y.
 VGM_CALC_BLOCK_FROM_OFFSET
       leay  vgmBlockSizeConst,PCR
       clrb
@@ -3696,7 +4234,7 @@ GRAB_VGM_CLOCK_VALUE
 
 ; --------------------------------------------------------------------
 ; User state. A = zero-based MPI slot (0..3), U = process data.
-; Processes share the module, including its strings.
+; The launcher and worker share the module, including its strings.
 ; Copy the template into our own stringBuffer before replacing '?'.
 ; PRINT_STR_OS9 finishes with the copy before PRINT_VGM_CLOCK reuses it.
 ; STRING_COPY_RAW preserves A. U preserved, D/X/Y and flags scratch.
@@ -3729,6 +4267,9 @@ PRINT_VGM_CLOCK
 	puls 	X,Y,U,PC 
 
       include cctlifetime.inc
+      include cctpanel.inc
+      include cctbrowse.inc
+      include cctseek.inc
 PAUSE_5_CYCLES
 *************************************************************************************
 	EMOD 
