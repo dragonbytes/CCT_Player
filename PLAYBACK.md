@@ -277,13 +277,20 @@ can check after worker exit even when detach notification failed.
 
 ## Test limits
 
-- Earlier HD6309 MAME checks on stock EOU 1.0.1 with 2 MiB and CoCoPSG
-  in slot 2 showed register 7 set to `$3F` after a forced exit. Both callbacks
-  were removed and allocation maps returned to baseline. Replay succeeded.
-- An earlier patched Mega Mini MAME 0.289 run delivered 520 OPL2 writes in
-  order in 40.886 s against 40.884 s expected. Longest observed callback
-  in a twelve-minute run was 2.868 ms. A separate 21-write pass plus mute
-  took 3.329 ms. These measurements predate loop and slice markers.
-- A physical CoCoSDC user reported a brief slowdown toggling Browse.
-  Verify note spacing, disk access, mute and restart on the final Mega Mini
-  build. PAL, 6809 and 512 KiB remain unverified.
+**CoCo 3 · stock EOU · CoCoSDC · Mega Mini MPI** — Playlists, progress,
+seek, BREAK, restart and **Q F** passed. No audible slowdown in Browse,
+even in large directories.
+
+**GShell** stayed responsive, but playback slowed. GCal would not start
+with Calculator open. Playback’s role is unknown.
+
+**Code size** — At 16,304 bytes, `cctplay` has 80 bytes of headroom
+before it needs a third 8 KiB block.
+
+**Earlier MAME tests** — CoCoPSG muted on forced exit. Both callbacks
+cleared, allocation maps matched baseline and replay succeeded.
+Before loop and slice markers, Mega Mini MAME 0.289 delivered 520 OPL2
+writes in order in 40.886 s (40.884 s expected). Peak callback time was
+2.868 ms over 12 minutes, or 3.329 ms in a separate 21-write mute test.
+
+PAL, 6809 and 512 KiB remain unverified.
